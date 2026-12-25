@@ -149,14 +149,9 @@ impl ExpertCache {
         let (sender, receiver) = mpsc::sync_channel::<Job>(chan_cap);
         let shared = Arc::new(Shared::default());
         let files = Arc::new(files);
-        if std::env::var_os("EMLX_EXPERT_NOCACHE").is_some() {
-            for file in files.iter() { set_nocache(file); }
-        }
         let receiver = Arc::new(Mutex::new(receiver));
         let n_workers = if budget >= (256 << 20) && file_count > 0 {
-            std::env::var("EMLX_EXPERT_IO_THREADS").ok().and_then(|s| s.parse().ok())
-                .filter(|n| (1..=32).contains(n))
-                .unwrap_or_else(|| thread::available_parallelism().map(|n| n.get()).unwrap_or(8).clamp(4, 10))
+            thread::available_parallelism().map(|n| n.get()).unwrap_or(8).clamp(4, 10)
         } else if budget > 0 && file_count > 0 {
             4
         } else {
@@ -847,23 +842,6 @@ impl ExpertCache {
         if let State::Ready(data) = entry.state { Rc::into_inner(data) } else { None }
     }
 }
-
-/// Ask the unified buffer cache not to retain this file's reads. The expert
-/// stream touches tens of GiB once per pass; cached pages would compete with
-/// the GPU slab pool for unified memory on a machine that cannot hold both.
-#[cfg(target_os = "macos")]
-fn set_nocache(file: &File) {
-    const F_NOCACHE: std::ffi::c_int = 48;
-    unsafe extern "C" {
-        fn fcntl(fd: std::ffi::c_int, cmd: std::ffi::c_int, ...) -> std::ffi::c_int;
-    }
-    let fd = std::os::fd::AsRawFd::as_raw_fd(file);
-    // Best effort: a failure only leaves caching on.
-    unsafe { fcntl(fd, F_NOCACHE, 1) };
-}
-
-#[cfg(not(target_os = "macos"))]
-fn set_nocache(_file: &File) {}
 
 fn read_job(files: &[File], job: &mut Job, shared: &Shared) -> Loaded {
     if shared.stopping.load(Ordering::Relaxed) {

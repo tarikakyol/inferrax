@@ -190,7 +190,6 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
     if let Some(q) = target_quant {
         model.set_target_quant(q);
     }
-    if std::env::var_os("EMLX_QUANT_LM_HEAD").is_some() { model.set_quant_lm_head(true); }
     if let Some(aq) = act_quant {
         model.set_act_quant(aq);
     }
@@ -901,7 +900,6 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
     // SAFETY: local immutable checkpoint directories.
     let mut model = unsafe { Checkpoint::open(dir) }?;
     model.set_target_quant(target_quant);
-    if std::env::var_os("EMLX_QUANT_LM_HEAD").is_some() { model.set_quant_lm_head(true); }
     model.set_act_quant(act_quant);
     let model_type = model
         .text()
@@ -978,7 +976,7 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
                 prefix_cache_entries: 4,
             };
             let mut s = match Scheduler::with_options(&model, None, opts(eff_la)) {
-                Err(error) if eff_la > 0 && error.contains("lookahead requires resident") => {
+                Err(error) if lookahead == 0 && eff_la > 0 && error.contains("lookahead requires resident") => {
                     eprintln!("inferrax: speculative decoding unavailable for this checkpoint ({error}); continuing without it");
                     eff_la = 0;
                     Scheduler::with_options(&model, None, opts(0))?

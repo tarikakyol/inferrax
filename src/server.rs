@@ -1697,7 +1697,6 @@ impl Server {
                         cfg_for_thread.shared_cache_bytes
                     };
                     model.set_target_quant(cfg_for_thread.target_quant);
-                    if std::env::var_os("EMLX_QUANT_LM_HEAD").is_some() { model.set_quant_lm_head(true); }
                     model.set_act_quant(cfg_for_thread.act_quant);
                     model.set_shared_cache_bytes(shared_budget);
                     model.set_expert_cache_bytes(cfg_for_thread.expert_cache_bytes)?;
@@ -1782,7 +1781,7 @@ impl Server {
                             prefix_cache_entries: cfg_for_thread.prefix_cache_entries,
                         };
                         let mut s = match Scheduler::with_options(&model, None, opts(effective_lookahead)) {
-                            Err(error) if effective_lookahead > 0 && error.contains("lookahead requires resident") => {
+                            Err(error) if cfg_for_thread.lookahead == 0 && effective_lookahead > 0 && error.contains("lookahead requires resident") => {
                                 eprintln!("warning: speculative decoding unavailable for this checkpoint ({error}); continuing without it");
                                 effective_lookahead = 0;
                                 Scheduler::with_options(&model, None, opts(0))

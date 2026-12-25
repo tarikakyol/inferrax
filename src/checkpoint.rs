@@ -153,16 +153,10 @@ impl Prepared<'_> {
 }
 
 /// Carve the MTP draft cache out of the configured expert budget. `total` is
-/// the draft layer's full expert working set; an explicit override (MiB) wins
-/// for experiments, otherwise use an eighth of the budget, at least 128 MiB,
-/// never more than the draft can use or half of the whole cache.
-fn split_expert_budget_for(bytes: usize, total: usize, override_mib: Option<usize>) -> (usize, usize) {
-    let mtp = match override_mib {
-        Some(mib) => mib.saturating_mul(1 << 20),
-        None => (bytes / 8).max(128 << 20),
-    }
-    .min(total)
-    .min(bytes / 2);
+/// the draft layer's full expert working set; the draft gets an eighth of the
+/// budget, at least 128 MiB, never more than it can use or half the cache.
+fn split_expert_budget_for(bytes: usize, total: usize) -> (usize, usize) {
+    let mtp = (bytes / 8).max(128 << 20).min(total).min(bytes / 2);
     (bytes - mtp, mtp)
 }
 
@@ -449,13 +443,11 @@ impl Checkpoint {
     /// Split the expert budget between the main cache and the MTP draft cache.
     /// The draft is a single small MoE layer; an eighth of the budget (capped at
     /// its full working set) keeps it resident without taking memory from the
-    /// main model beyond what was already configured. `EMLX_MTP_CACHE_MIB`
-    /// overrides the split for experiments.
+    /// main model beyond what was already configured.
     fn split_expert_budget(&self, bytes: usize) -> (usize, usize) {
         if !self.has_mistral5_mtp() { return (bytes, 0); }
         let Some(total) = self.mtp_expert_total_bytes() else { return (bytes, 0) };
-        let override_mib = std::env::var("EMLX_MTP_CACHE_MIB").ok().and_then(|s| s.parse::<usize>().ok());
-        split_expert_budget_for(bytes, total, override_mib)
+        split_expert_budget_for(bytes, total)
     }
 
     /// Limit packed expert bytes, including scheduled reads. Zero restores mmap-only
@@ -1670,23 +1662,20 @@ mod tests {
     fn mtp_cache_gets_its_working_set_out_of_the_existing_budget() {
         let total = 512 * 2 * 1_671_168;
         let bytes = 19usize << 30;
-        let (main, mtp) = split_expert_budget_for(bytes, total, None);
+        let (main, mtp) = split_expert_budget_for(bytes, total);
         assert_eq!(mtp, total, "a large budget holds the whole draft layer");
         assert_eq!(main + mtp, bytes);
     }
 
     #[test]
-    fn mtp_cache_split_shrinks_with_the_budget_and_honors_override() {
+    fn mtp_cache_split_shrinks_with_the_budget() {
         let total = 512 * 2 * 1_671_168;
-        let (main, mtp) = split_expert_budget_for(2usize << 30, total, None);
+        let (main, mtp) = split_expert_budget_for(2usize << 30, total);
         assert_eq!(mtp, 256 << 20);
         assert_eq!(main + mtp, 2usize << 30);
-        let (main, mtp) = split_expert_budget_for(19usize << 30, total, Some(300));
-        assert_eq!(mtp, 300 << 20);
-        assert_eq!(main + mtp, 19usize << 30);
-        // Never more than half the cache, even with an oversized override.
-        let (main, mtp) = split_expert_budget_for(1usize << 30, total, Some(4096));
-        assert_eq!(mtp, 1usize << 29);
-        assert_eq!(main, 1usize << 29);
+        // Never more than half the cache.
+        let (main, mtp) = split_expert_budget_for(200usize << 20, total);
+        assert_eq!(mtp, 100usize << 20);
+        assert_eq!(main, 100usize << 20);
     }
 }
