@@ -1417,10 +1417,8 @@ impl Checkpoint {
                 }
                 let (j, id) = missing[resolve_idx];
                 let mut rw = cache.borrow_mut();
-                let got = if scan_mode { rw.get_scan(&switch_names[j], id) } else { rw.get(&switch_names[j], id) };
-                if got.is_ok() { rw.pin(&switch_names[j], id); }
-                if let Err(e) = got {
-                }
+                let _ = if scan_mode { rw.get_scan(&switch_names[j], id)? } else { rw.get(&switch_names[j], id)? };
+                rw.pin(&switch_names[j], id);
             }
         }
         let rw = cache.borrow();

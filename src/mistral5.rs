@@ -2384,8 +2384,11 @@ impl GpuMistral5 {
             if !ok {
                 return Err(metal_error(&error));
             }
+            // Bit 4 (non-finite router logits) and bit 2 (non-finite value or
+            // lm_head logit, set by the native wrapper) stop drafting without
+            // failing the request; the target model decodes without a draft.
             if (status & 4) != 0 {
-                return Err("non-finite Mistral 5 MTP router logits".into());
+                return Ok((None, Vec::new()));
             }
             if (status & 1) != 0 {
                 let mut seen = [0u64; 8];
@@ -2422,6 +2425,9 @@ impl GpuMistral5 {
                     ));
                 }
                 continue;
+            }
+            if (status & 2) != 0 {
+                return Ok((None, Vec::new()));
             }
             c.touch_experts_2_mtp(&mtp.experts.switch_names, &mtp.ids_scratch[..slots])?;
             break;
@@ -2659,14 +2665,19 @@ impl GpuMistral5 {
                 let st = step_status[s];
                 let s_off = if s == 0 { 0 } else { (step0_count + s - 1) * top_k };
                 let s_len = if s == 0 { step0_count * top_k } else { top_k };
-                if (st & 4) != 0 {
-                    return Err("non-finite Mistral 5 MTP router logits".into());
-                }
                 if (st & 1) != 0 {
                     missed_step = Some((s, s_off, s_len));
                     break;
                 }
+                if (st & 4) != 0 {
+                    break;
+                }
                 if (st & 2) != 0 {
+                    // Step 0's KV was written even when its draft is discarded;
+                    // keep positions aligned for the next MTP call.
+                    if s == 0 && !committed_step0 {
+                        mtp.committed_pos += step0_count;
+                    }
                     break;
                 }
                 c.touch_experts_2_mtp(&mtp.experts.switch_names, &mtp.ids_scratch[s_off..s_off + s_len])?;
@@ -2775,7 +2786,7 @@ impl GpuMistral5 {
             c, cfg, &toks, &h_in, base_pos, true, max_drafts > 1,
         )?;
         self.mtp.as_mut().unwrap().committed_pos += n_commit;
-        let d1 = d1_opt.ok_or("missing Mistral 5 MTP draft token")?;
+        let Some(d1) = d1_opt else { return Ok(Vec::new()); };
         let mut drafts = Vec::with_capacity(max_drafts);
         drafts.push(d1);
         let mut cur_tok = d1;
@@ -2785,7 +2796,7 @@ impl GpuMistral5 {
             let (dn_opt, next_h) = self.run_mtp_batch(
                 c, cfg, &[cur_tok], &cur_h, tent_pos, true, want_h,
             )?;
-            let dn = dn_opt.ok_or("missing Mistral 5 MTP recursive draft token")?;
+            let Some(dn) = dn_opt else { break; };
             drafts.push(dn);
             cur_tok = dn;
             cur_h = next_h;

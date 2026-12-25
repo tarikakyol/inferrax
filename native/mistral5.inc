@@ -2065,15 +2065,14 @@ bool emlx_mistral5_mtp_step(void *handle,
         uint32_t inv_bits = *(const uint32_t *)(storage + off_invalid);
         *status_out = st;
         memcpy(ids_out, storage + off_ids, slots * sizeof(uint32_t));
+        // Non-finite MTP values are a stop-drafting signal, not a request
+        // failure: status bit 2 tells the caller to decode without a draft.
         if (!stopped && inv_bits != 0u) {
-            report(error, capacity, @"non-finite value in Mistral 5 MTP pass");
-            return false;
+            *status_out = st | 2u;
+            return true;
         }
+        bool bad_head = false;
         if (!stopped) {
-            if (h_last_out) {
-                memcpy(h_last_out, storage + off_hout + (count - 1u) * hidden * sizeof(float),
-                       hidden * sizeof(float));
-            }
             if (m->do_greedy && greedy_token_out) {
                 typedef struct { uint32_t score, id; } Winner;
                 const Winner *winners = (const Winner *)(storage + off_winners);
@@ -2083,11 +2082,18 @@ bool emlx_mistral5_mtp_step(void *handle,
                     if (w.score > best.score) best = w;
                 }
                 if (best.score == UINT32_MAX || best.id >= vocab) {
-                    report(error, capacity, @"non-finite Mistral 5 MTP lm_head logit");
-                    return false;
+                    bad_head = true;
+                } else {
+                    *greedy_token_out = best.id;
                 }
-                *greedy_token_out = best.id;
             }
+            if (!bad_head && h_last_out) {
+                memcpy(h_last_out, storage + off_hout + (count - 1u) * hidden * sizeof(float),
+                       hidden * sizeof(float));
+            }
+        }
+        if (bad_head) {
+            *status_out = st | 2u;
         }
         return true;
     }
@@ -2749,16 +2755,19 @@ bool emlx_mistral5_mtp_chain(void *handle,
         memcpy(draft_tokens_out, storage + off_draft_ids, num_steps * sizeof(uint32_t));
         const uint32_t *scores = (const uint32_t *)(storage + off_draft_scores);
 
-        if (!stopped && inv_bits != 0u) {
-            report(error, capacity, @"non-finite value in Mistral 5 MTP chain");
-            return false;
-        }
+        // Non-finite values in the draft chain are not a request failure: every
+        // draft is verified by the target model, so stop drafting and keep the
+        // steps that completed cleanly instead of failing the whole request.
         size_t completed = stopped ? (size_t)(stopped - 1u) : num_steps;
         for (size_t i = 0; i < completed; ++i) {
             if (scores[i] == UINT32_MAX || draft_tokens_out[i] >= vocab) {
-                report(error, capacity, @"non-finite Mistral 5 MTP chain lm_head logit");
-                return false;
+                step_status_out[i] |= 2u; // stop: the caller must not use this draft
+                break;
             }
+        }
+        if (!stopped && inv_bits != 0u) {
+            step_status_out[0] |= 2u;
+            return true;
         }
         if (stopped > 1u && resume_h_out) {
             memcpy(resume_h_out, storage + off_hin, hidden * sizeof(float));

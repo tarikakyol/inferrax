@@ -190,6 +190,7 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
     if let Some(q) = target_quant {
         model.set_target_quant(q);
     }
+    if std::env::var_os("EMLX_QUANT_LM_HEAD").is_some() { model.set_quant_lm_head(true); }
     if let Some(aq) = act_quant {
         model.set_act_quant(aq);
     }
@@ -900,6 +901,7 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
     // SAFETY: local immutable checkpoint directories.
     let mut model = unsafe { Checkpoint::open(dir) }?;
     model.set_target_quant(target_quant);
+    if std::env::var_os("EMLX_QUANT_LM_HEAD").is_some() { model.set_quant_lm_head(true); }
     model.set_act_quant(act_quant);
     let model_type = model
         .text()
@@ -961,24 +963,28 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
             )?
         }
         None => {
-            let eff_la = if lookahead > 0 {
+            let mut eff_la = if lookahead > 0 {
                 lookahead
             } else if model.has_mistral5_mtp() {
                 3
             } else {
                 0
             };
-            let mut s = Scheduler::with_options(
-                &model,
-                None,
-                SchedulerOptions {
-                    max_sequences: 1,
-                    token_budget: 24576,
-                    lookahead: eff_la,
-                    max_model_len: effective_len,
-                    prefix_cache_entries: 4,
-                },
-            )?;
+            let opts = |la| SchedulerOptions {
+                max_sequences: 1,
+                token_budget: 24576,
+                lookahead: la,
+                max_model_len: effective_len,
+                prefix_cache_entries: 4,
+            };
+            let mut s = match Scheduler::with_options(&model, None, opts(eff_la)) {
+                Err(error) if eff_la > 0 && error.contains("lookahead requires resident") => {
+                    eprintln!("inferrax: speculative decoding unavailable for this checkpoint ({error}); continuing without it");
+                    eff_la = 0;
+                    Scheduler::with_options(&model, None, opts(0))?
+                }
+                other => other?,
+            };
             if eff_la > 0 && !model.has_mistral5_mtp() {
                 s.set_draft_tokenizer(formatter.tokenizer());
             }

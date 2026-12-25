@@ -204,6 +204,31 @@ impl ExpertCache {
         })
     }
 
+    fn take_free_slice(&mut self, bytes: usize, reserved: bool) -> Option<(usize, usize)> {
+        let reserved_slab = self.reserved_slab;
+        let slices = self.free_slices.get_mut(&bytes)?;
+        let pos = slices.iter().rposition(|&(slab_id, _)| {
+            (Some(slab_id) == reserved_slab) == reserved
+        })?;
+        Some(slices.swap_remove(pos))
+    }
+
+    fn split_free_slice(&mut self, bytes: usize, reserved: bool) -> Option<(usize, usize)> {
+        let reserved_slab = self.reserved_slab;
+        let (len, pos) = self.free_slices.iter()
+            .filter(|(len, _)| **len > bytes)
+            .filter_map(|(&len, slices)| {
+                slices.iter().rposition(|&(slab_id, _)| {
+                    (Some(slab_id) == reserved_slab) == reserved
+                }).map(|pos| (len, pos))
+            })
+            .min_by_key(|&(len, _)| len)?;
+        let slices = self.free_slices.get_mut(&len)?;
+        let (slab_id, offset) = slices.swap_remove(pos);
+        self.free_slices.entry(len - bytes).or_default().push((slab_id, offset + bytes));
+        Some((slab_id, offset))
+    }
+
     fn alloc_slab_slice(&mut self, gpu: &Linear, bytes: usize) -> Option<ExpertBuffer> {
         if self.slab_bytes == 0 || bytes > self.slab_bytes || !bytes.is_multiple_of(256) {
             return None;
@@ -213,7 +238,7 @@ impl ExpertCache {
                 self.free_slices.entry(len).or_default().push((slab_id, off));
             }
         }
-        if let Some((slab_id, offset)) = self.free_slices.get_mut(&bytes).and_then(Vec::pop) {
+        if let Some((slab_id, offset)) = self.take_free_slice(bytes, false) {
             return Some(ExpertBuffer::from_slab(
                 self.slabs[slab_id].clone(), slab_id, offset, bytes, self.free_return.clone(),
             ));
@@ -221,18 +246,7 @@ impl ExpertCache {
         // A full pool may only hold free slices of other sizes. Split the
         // smallest larger one so a request of a different plane size (e.g. the
         // MTP experts beside the main model's) can still get Metal storage.
-        let donor = self
-            .free_slices
-            .iter()
-            .filter(|(len, slices)| {
-                **len > bytes
-                    && slices.last().is_some_and(|(slab_id, _)| Some(*slab_id) != self.reserved_slab)
-            })
-            .min_by_key(|(len, _)| **len)
-            .and_then(|(&len, slices)| slices.last().map(|&(slab_id, offset)| (len, slab_id, offset)));
-        if let Some((len, slab_id, offset)) = donor {
-            if let Some(slices) = self.free_slices.get_mut(&len) { slices.pop(); }
-            self.free_slices.entry(len - bytes).or_default().push((slab_id, offset + bytes));
+        if let Some((slab_id, offset)) = self.split_free_slice(bytes, false) {
             return Some(ExpertBuffer::from_slab(
                 self.slabs[slab_id].clone(), slab_id, offset, bytes, self.free_return.clone(),
             ));
@@ -267,6 +281,18 @@ impl ExpertCache {
                 self.slabs.push(slab);
             }
             let id = self.reserved_slab.unwrap();
+            if let Some((slab_id, offset)) = self.take_free_slice(bytes, true) {
+                debug_assert_eq!(slab_id, id);
+                return Some(ExpertBuffer::from_slab(
+                    self.slabs[id].clone(), id, offset, bytes, self.free_return.clone(),
+                ));
+            }
+            if let Some((slab_id, offset)) = self.split_free_slice(bytes, true) {
+                debug_assert_eq!(slab_id, id);
+                return Some(ExpertBuffer::from_slab(
+                    self.slabs[id].clone(), id, offset, bytes, self.free_return.clone(),
+                ));
+            }
             if self.reserved_cursor + bytes > self.slabs[id].bytes {
                 return None;
             }
@@ -1072,6 +1098,22 @@ mod tests {
         assert_eq!(addrs[1].0, addrs[0].0 + plane as u64);
         assert_eq!(addrs[2].0, addrs[0].0 + 2 * plane as u64);
         assert_eq!(addrs[3].0, 0);
+    }
+
+    #[test]
+    fn reserved_slab_slices_are_only_reused_by_the_reserved_pool() {
+        let mut cache = ExpertCache::new(vec![], 64 << 20).unwrap();
+        cache.reserved_slab = Some(0);
+        cache.free_slices.insert(1024, vec![(0, 0), (1, 2048)]);
+        assert_eq!(cache.take_free_slice(1024, false), Some((1, 2048)));
+        assert_eq!(cache.take_free_slice(1024, true), Some((0, 0)));
+
+        cache.reserved_slab = Some(1);
+        cache.free_slices.insert(2048, vec![(0, 4096), (1, 0)]);
+        assert_eq!(cache.split_free_slice(1024, false), Some((0, 4096)));
+        assert!(cache.free_slices[&1024].contains(&(0, 5120)));
+        assert_eq!(cache.split_free_slice(1024, true), Some((1, 0)));
+        assert!(cache.free_slices[&1024].contains(&(1, 1024)));
     }
 
     #[test]
